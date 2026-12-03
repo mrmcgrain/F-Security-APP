@@ -15,6 +15,8 @@ class ActiveSession {
   final StringBuffer rawOutput;
   final String pidFile;
   bool isRunning;
+  int? exitCode;
+  bool get succeeded => !isRunning && !killed && exitCode == 0;
   // True once a user-initiated kill() has run, so the PTY's onDone (fired by
   // killing the PTY) knows not to show a "Scan complete" notification.
   bool killed = false;
@@ -130,15 +132,20 @@ class SessionManager {
               }
             }
           },
-          onDone: () {
+          onDone: () async {
+            session.exitCode = await pty.exitCode;
             session.isRunning = false;
-            _remove(module.id);
+            if (identical(_sessions[module.id], session)) _remove(module.id);
             session.onDone?.call();
             // User-initiated kill() already handled the notification state and
             // must not trigger a "Scan complete" pop-up.
             if (session.killed) return;
             if (_sessions.isEmpty) {
-              unawaited(ScanForegroundService.completeScan(module.name));
+              if (session.succeeded) {
+                unawaited(ScanForegroundService.completeScan(module.name));
+              } else {
+                unawaited(ScanForegroundService.stopScan());
+              }
             } else {
               unawaited(ScanForegroundService.updateLabel(
                   _sessions.values.first.module.name));

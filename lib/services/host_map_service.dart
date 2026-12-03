@@ -4,11 +4,15 @@ import '../models/host_map.dart';
 class HostMapService {
   // Parse nmap.txt + fscan.txt from a session directory into a HostMap.
   // brute.txt is checked to flag hosts with cracked credentials.
-  static Future<HostMap> parse(String sessionPath, String sessionName) async {
+  static Future<HostMap> parse(
+    String sessionPath,
+    String sessionName, {
+    Future<String> Function(String path) readFile = _read,
+  }) async {
     final Map<String, Set<String>> raw = {}; // ip → set of "port/proto"
 
     for (final file in ['nmap.txt', 'fscan.txt']) {
-      final content = await _read('$sessionPath/$file');
+      final content = await readFile('$sessionPath/$file');
       if (content.isEmpty) continue;
 
       if (file == 'nmap.txt') {
@@ -19,7 +23,7 @@ class HostMapService {
     }
 
     // Build credential set from brute.txt
-    final bruteContent = await _read('$sessionPath/brute.txt');
+    final bruteContent = await readFile('$sessionPath/brute.txt');
     final hostsWithCreds = <String>{};
     for (final line in bruteContent.split('\n')) {
       final m = RegExp(r'(\d+\.\d+\.\d+\.\d+)').firstMatch(line);
