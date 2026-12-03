@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
@@ -25,6 +26,8 @@ class SessionInfo {
 }
 
 class ReportService {
+  static const _nucleiJsonl = 'nuclei.jsonl';
+
   static String get _resultsPath =>
       '${NetHunterService.chrootPath}${NetHunterService.scriptsPath}/results';
 
@@ -149,7 +152,10 @@ code{color:var(--cy);font-size:0.88em;word-break:break-all}
 
   // ── Project report (Dart-generated) ──────────────────────────────────────
 
-  static Future<String?> generateProjectReport(Project project) async {
+  static Future<String?> generateProjectReport(
+    Project project, {
+    Future<ProcessResult> Function(String, List<String>) run = Process.run,
+  }) async {
     if (project.id == null) return null;
     try {
       final sessions = await ProjectService.getSessions(project.id!);
@@ -157,10 +163,10 @@ code{color:var(--cy);font-size:0.88em;word-break:break-all}
       final creds    = await ProjectService.getCredentials(project.id!);
       final notes    = await ProjectService.getNotes(project.id!);
 
-      // Read raw .txt files from each linked session (one su call per session)
+      // Read linked results with one su call per session.
       final rawFiles = <String, Map<String, String>>{};
       for (final s in sessions) {
-        rawFiles[s.folderName] = await _readSessionFiles(s.folderName);
+        rawFiles[s.folderName] = await _readSessionFiles(s.folderName, run);
       }
 
       final htmlContent = _buildProjectHtml(project, sessions, hosts, creds, notes, rawFiles);
@@ -174,34 +180,42 @@ code{color:var(--cy);font-size:0.88em;word-break:break-all}
     }
   }
 
-  // Read all .txt files in a session folder in a single su call
-  static Future<Map<String, String>> _readSessionFiles(String folderName) async {
+  static Future<Map<String, String>> _readSessionFiles(
+    String folderName,
+    Future<ProcessResult> Function(String, List<String>) run,
+  ) async {
     final dir = '$_resultsPath/$folderName';
-    final r = await Process.run('su', ['-c',
-      'for f in "$dir"/*.txt; do '
+    final quotedDir = NetHunterService.shellQuote(dir);
+    final r = await run('su', ['-c',
+      'for f in $quotedDir/*.txt $quotedDir/$_nucleiJsonl; do '
       '  [ -f "\$f" ] || continue; '
-      '  echo "<<FSECBND:\$(basename \$f)>>"; '
+      '  printf "<<FSECBND:%s>>\\n" "\${f##*/}"; '
       '  cat "\$f"; '
+      '  printf "\\n"; '
       'done 2>/dev/null'
     ]);
     final output = r.stdout.toString();
     final result = <String, String>{};
-    // NOTE: use $ for end-of-input, NOT \Z — Dart's RegExp is ECMAScript, where
-    // \Z is an identity escape matching a literal 'Z', which truncated content
-    // at the first uppercase Z in any file.
-    final re = RegExp(r'<<FSECBND:([^>]+)>>\n([\s\S]*?)(?=<<FSECBND:|$)');
+    // Frame markers begin a line. A marker inside a JSON string is file data.
+    final re = RegExp(
+      r'^<<FSECBND:([^>\n]+)>>\n([\s\S]*?)(?=^<<FSECBND:|(?![\s\S]))',
+      multiLine: true,
+    );
     for (final m in re.allMatches(output)) {
       final name = m.group(1)!.trim();
-      if (name.isNotEmpty) result[name] = m.group(2)!;
+      final contents = m.group(2)!;
+      if (name.isNotEmpty) {
+        result[name] = contents.endsWith('\n')
+            ? contents.substring(0, contents.length - 1)
+            : contents;
+      }
     }
     return result;
   }
 
   // ── Parsers for key findings ──────────────────────────────────────────────
 
-  // Parse nuclei.txt files across all sessions.
-  // Nuclei line format: [template-id] [protocol] [severity] target [extras]
-  // Filters out service-detection-only templates that aren't real vulnerabilities.
+  // Filter out bare service-detection templates in standalone and LAN results.
   static final _detectOnlyRe = RegExp(
     r'^(ssh|ftp|http|smtp|rdp|vnc|telnet|snmp|dns|ntp|ldap|smb|'
     r'mssql|mysql|mongodb|redis|elasticsearch|memcached|'
@@ -219,26 +233,21 @@ code{color:var(--cy);font-size:0.88em;word-break:break-all}
   static List<Map<String, String>> _parseNucleiFindings(
       Map<String, Map<String, String>> rawFiles) {
     final findings = <Map<String, String>>[];
-    final re = RegExp(
-        r'^\[([^\]]+)\]\s+\[([^\]]+)\]\s+\[([^\]]+)\]\s+(\S+)\s*(.*)$');
     for (final sessionFiles in rawFiles.values) {
       for (final entry in sessionFiles.entries) {
-        if (!entry.key.toLowerCase().contains('nuclei')) continue;
-        for (final line in entry.value.split('\n')) {
-          final m = re.firstMatch(line.trim());
-          if (m == null) continue;
-          final id  = m.group(1)!.trim();
-          final sev = m.group(3)!.trim().toLowerCase();
-          final extra = m.group(5)!.trim();
-          // Skip bare service-detection templates unless they reference a real vuln keyword
+        final name = entry.key.toLowerCase();
+        final isJsonl = name == _nucleiJsonl;
+        if (!isJsonl && !name.contains('nuclei')) continue;
+        final parseLine = isJsonl ? _parseNucleiJsonLine : _parseNucleiTextLine;
+        for (final rawLine in entry.value.split('\n')) {
+          final line = rawLine.trim();
+          if (line.isEmpty) continue;
+          final finding = parseLine(line);
+          if (finding == null) continue;
+          final id = finding['id']!;
+          final extra = finding['extra']!;
           if (_detectOnlyRe.hasMatch(id) && !_vulnKeyRe.hasMatch('$id $extra')) continue;
-          findings.add({
-            'id':       id,
-            'protocol': m.group(2)!.trim(),
-            'severity': sev,
-            'target':   m.group(4)!.trim(),
-            'extra':    extra,
-          });
+          findings.add(finding);
         }
       }
     }
@@ -251,6 +260,53 @@ code{color:var(--cy);font-size:0.88em;word-break:break-all}
       return ai2.compareTo(bi2);
     });
     return findings;
+  }
+
+  static final _nucleiTextRe = RegExp(
+    r'^\[([^\]]+)\]\s+\[([^\]]+)\]\s+\[([^\]]+)\]\s+(\S+)\s*(.*)$',
+  );
+
+  static Map<String, String>? _parseNucleiTextLine(String line) {
+    final match = _nucleiTextRe.firstMatch(line);
+    if (match == null) return null;
+    return {
+      'id': match.group(1)!.trim(),
+      'protocol': match.group(2)!.trim(),
+      'severity': match.group(3)!.trim().toLowerCase(),
+      'target': match.group(4)!.trim(),
+      'extra': match.group(5)!.trim(),
+    };
+  }
+
+  static Map<String, String>? _parseNucleiJsonLine(String line) {
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(line);
+    } on FormatException {
+      return null;
+    }
+    if (decoded is! Map<String, dynamic>) return null;
+    final id = _nonEmptyString(decoded['template-id']);
+    final target = _nonEmptyString(decoded['matched-at']) ??
+        _nonEmptyString(decoded['url']) ??
+        _nonEmptyString(decoded['host']);
+    if (id == null || target == null) return null;
+
+    final info = decoded['info'];
+    final metadata = info is Map<String, dynamic> ? info : null;
+    return {
+      'id': id,
+      'protocol': _nonEmptyString(decoded['type']) ?? 'unknown',
+      'severity': _nonEmptyString(metadata?['severity'])?.toLowerCase() ?? 'unknown',
+      'target': target,
+      'extra': _nonEmptyString(metadata?['name']) ?? '',
+    };
+  }
+
+  static String? _nonEmptyString(Object? value) {
+    if (value is! String) return null;
+    final text = value.trim();
+    return text.isEmpty ? null : text;
   }
 
   // Parse credential lines from brute.txt, chain_creds.txt, crackmap.txt, vnc.txt, etc.
@@ -1052,22 +1108,23 @@ footer{margin-top:24px;padding-top:12px;border-top:1px solid var(--bd);
       sb.write('</div></div>\n');
     }
 
-    // ── Raw Module Output (collapsed, per session — nmap files excluded) ─────
-    final nonNmapFiles = rawFiles.map((session, files) => MapEntry(
+    // Keep raw Nuclei JSON out of exports because it can contain requests and responses.
+    final rawTextFiles = rawFiles.map((session, files) => MapEntry(
       session,
       Map.fromEntries(files.entries.where(
-          (e) => !RegExp(r'^nmap', caseSensitive: false).hasMatch(e.key))),
+          (e) => e.key != _nucleiJsonl &&
+              !RegExp(r'^nmap', caseSensitive: false).hasMatch(e.key))),
     ));
-    final totalNonNmap = nonNmapFiles.values.fold(0, (s, m) => s + m.length);
-    if (totalNonNmap > 0) {
+    final totalRawFiles = rawTextFiles.values.fold(0, (s, m) => s + m.length);
+    if (totalRawFiles > 0) {
       sb.write('''
 <div class="sec col" id="sec-raw">
 <h2><span>≡ RAW MODULE OUTPUT</span>
-    <span class="sec-badge">${sessions.length} sessions &nbsp;·&nbsp; $totalNonNmap files</span></h2>
+    <span class="sec-badge">${sessions.length} sessions &nbsp;·&nbsp; $totalRawFiles files</span></h2>
 <div class="sec-body">
 ''');
       for (final s in sortedSessions) {
-        final files = nonNmapFiles[s.folderName];
+        final files = rawTextFiles[s.folderName];
         if (files == null || files.isEmpty) continue;
         final modLabel = s.moduleName != null ? '${_e(s.moduleName!)}  ' : '';
         sb.write('''<div class="sec col" style="margin-bottom:8px">
