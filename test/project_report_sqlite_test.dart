@@ -1,8 +1,11 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:fsecurity/models/project.dart';
 import 'package:fsecurity/services/host_map_service.dart';
+import 'package:fsecurity/services/nethunter_service.dart';
 import 'package:fsecurity/services/project_service.dart';
+import 'package:fsecurity/services/report_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
@@ -26,6 +29,9 @@ class _TemporaryDocuments extends PathProviderPlatform {
 
   @override
   Future<String?> getApplicationDocumentsPath() async => path;
+
+  @override
+  Future<String?> getTemporaryPath() async => path;
 }
 
 Future<void> _importReport(int projectId, String report) async {
@@ -149,6 +155,80 @@ Nmap scan report for $_host
         secondHost.ports.map((port) => port.hostId),
         everyElement(secondHost.id),
       );
+    },
+  );
+
+  test(
+    'project HTML includes guided LAN and standalone Nuclei findings',
+    () async {
+      final originalChroot = NetHunterService.chrootPath;
+      final originalScripts = NetHunterService.scriptsPath;
+      addTearDown(() {
+        NetHunterService.chrootPath = originalChroot;
+        NetHunterService.scriptsPath = originalScripts;
+      });
+      NetHunterService.chrootPath = documents!.path;
+      NetHunterService.scriptsPath = '/fixture scripts';
+
+      const folder = 'project fixtures/session-03';
+      final session = await Directory(
+        '${documents!.path}${NetHunterService.scriptsPath}/results/$folder',
+      ).create(recursive: true);
+      final project = await ProjectService.createProject(
+        'Report fixture',
+        _host,
+      );
+      await ProjectService.attachSession(project.id!, folder, 'Nuclei');
+
+      Future<void> writeFixture(String name, String contents) =>
+          File(p.join(session.path, name)).writeAsString(contents);
+
+      final finding = jsonEncode({
+        'template-id': 'guided-fixture-exposure',
+        'type': 'http',
+        'host': _host,
+        'matched-at': 'https://example.test/status',
+        'info': {
+          'severity': 'HIGH',
+          'name': 'Guided <fixture> <<FSECBND:fake.txt>>',
+        },
+        'request': 'fixture-request-body',
+        'response': 'fixture-response-body',
+      });
+      await writeFixture('nuclei.jsonl', 'malformed fixture\n$finding');
+      await writeFixture('nuclei_web.jsonl', finding);
+      await writeFixture(
+        'nuclei.txt',
+        '[standalone-fixture] [tcp] [medium] $_host:53 Standalone fixture',
+      );
+
+      final path = await ReportService.generateProjectReport(
+        project,
+        run: (executable, arguments) {
+          expect(executable, 'su');
+          return Process.run('sh', arguments);
+        },
+      );
+      expect(path, isNotNull);
+
+      final html = await File(path!).readAsString();
+      final sectionStart = html.indexOf('id="sec-vulns"');
+      expect(sectionStart, greaterThanOrEqualTo(0));
+      final findings = html.substring(
+        sectionStart,
+        html.indexOf('</tbody>', sectionStart),
+      );
+      expect(findings, contains('2 finding(s)'));
+      expect(findings, contains('guided-fixture-exposure'));
+      expect(findings, contains('https://example.test/status'));
+      expect(findings, contains('>high</span>'));
+      expect(
+        findings,
+        contains('Guided &lt;fixture&gt; &lt;&lt;FSECBND:fake.txt&gt;&gt;'),
+      );
+      expect(findings, contains('standalone-fixture'));
+      expect(html, isNot(contains('fixture-request-body')));
+      expect(html, isNot(contains('fixture-response-body')));
     },
   );
 }
